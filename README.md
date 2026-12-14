@@ -1,6 +1,6 @@
 # TaoMate-RefVSR
 
-基于 **MiniMax H3-Ref2VA** 的全序列视频超分辨率项目，支持 2×/3×/4× 空间放大、可选参考图（`--ref`）与高清首帧锚点（`--hd-reference`）引导。本仓库在原版多卡推理基础上完成了**单卡 24 GB 显存适配、推理/解码加速、色彩一致性修复、批处理与 Web 服务化**改造。
+基于 **MiniMax H3-Ref2VA** 的全序列视频超分辨率项目，支持 2×/3×/4× 空间放大、可选参考图（`--ref`）与高清首帧锚点（`--hd-reference`）引导。本仓库在原版多卡推理基础上完成了**单卡 24 GB 显存适配、推理/解码加速、色彩一致性修复与 Web 服务化**改造。
 
 ---
 
@@ -95,8 +95,7 @@ python infer.py \
   --scale 2 --steps 2 --tight-align --encoder libx264
 ```
 
-### 3. 批量推理与 Web 服务
-- **常驻内存批量推理**：`python batch_infer.py --input-dir /path/to/inputs --output-dir /path/to/outputs --model-root /path/to/weights --weights /path/to/weights`
+### 3. Web 服务与前端
 - **HTTP 队列服务**：`python serve.py --model-root /path/to/weights --weights /path/to/weights`
 - **Gradio 可视化界面**：`python gradio_app.py`
 
@@ -145,14 +144,6 @@ python infer.py \
 | `1920x1080` | `3840x2160` | `4.71s` (113) | 21m 36s | 39m 37s | 17.41 GiB |
 | `1920x1080`（`--hd-reference`） | `3840x2160` | `4.71s` (113) | 26m 42s | — | 18.70 GiB |
 | `2048x1080` | `4096x2160` | `3.92s` (94) | 18m 47s | 34m 34s | 17.49 GiB |
-
----
-
-## 单元测试
-
-```bash
-python -m unittest discover -s tests -v
-```
 
 ---
 

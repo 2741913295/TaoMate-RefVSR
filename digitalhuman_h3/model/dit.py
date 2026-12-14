@@ -26,11 +26,13 @@ from .architecture import (
 from .layers import (
     BF16,
     FP32,
+    _INFERENCE_ROWS,
     MiniMaxH3DiTBlock,
     MiniMaxH3FinalLayer,
     MiniMaxH3Rope,
     MiniMaxH3TimeEmbedder,
     MiniMaxH3TokenRefiner,
+    compute_modulation_runs,
     rope_cos_sin_cache,
 )
 
@@ -78,6 +80,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "refiner_packed_seq_params",
         "streaming_cache_only",
         "skip_audio_output_head",
+        "attention_head_groups",
     }
 )
 
@@ -154,6 +157,8 @@ class MiniMaxH3DiT(nn.Module):
         self._inference_static_adaln_input_cache: dict[int, torch.Tensor] = {}
         self._inference_static_adaln_input_hits = 0
         self._inference_static_adaln_input_misses = 0
+        self._block_offloader: Any | None = None
+        self._inference_attention_head_groups: int = 1
 
     def enable_inference_static_timestep_cache(self) -> None:
         """Reuse exact timestep/AdaLN outputs for repeated inference schedules."""
@@ -403,6 +408,20 @@ class MiniMaxH3DiT(nn.Module):
         # Ulysses shard contains no rows for one modality; otherwise ranks enter
         # different parameter all-gathers and deadlock.  Empty linear inputs
         # preserve the collective order without adding packed-sequence rows.
+        if (not torch.is_grad_enabled() and self.parallel_context.tp_world_size == 1
+                and self.parallel_context.ulysses_world_size == 1):
+            # No backward dependencies or distributed collectives in local inference.
+            for source, ids, rows, projection in (
+                (x, img_global_ids, img_row_ids, self.video_patch_proj),
+                (audio_x, audio_global_ids, audio_row_ids, self.audio_patch_proj),
+            ):
+                flat = source.view(-1, source.shape[-1])
+                for start in range(0, len(rows), _INFERENCE_ROWS):
+                    part = slice(start, start + _INFERENCE_ROWS)
+                    inputs = flat.index_select(0, ids[part]).to(FP32)
+                    write_rows(0, rows[part], projection(inputs).to(BF16))
+            return embeddings, self.time_embedder(unique_timesteps)
+
         video_rows = (
             x.view(-1, x.shape[-1]).index_select(0, img_global_ids)
             if img_row_ids.numel()
@@ -551,9 +570,26 @@ class MiniMaxH3DiT(nn.Module):
                 alpha=MINIMAX_H3_ADALN_MODALITY_NUM,
             )
         cu_seqlens = cu_seqlens.to(device)
-        for block in self.blocks:
-            hidden = block(
-                hidden,
+        modulation_runs = (
+            compute_modulation_runs(combined)
+            if (not torch.is_grad_enabled() and local_seq_len > _INFERENCE_ROWS)
+            else None
+        )
+        attention_head_groups = int(
+            kwargs.get(
+                "attention_head_groups",
+                getattr(self, "_inference_attention_head_groups", 1),
+            )
+        )
+        block_offloader = getattr(self, "_block_offloader", None)
+        if block_offloader is not None:
+            # Transfer ownership so this caller does not retain the initial
+            # embedding throughout the other 49 blocks (~1.57 GiB at 2K).
+            initial = [hidden]
+            del hidden
+            hidden = block_offloader.run_blocks(
+                self.blocks,
+                initial,
                 adaln_input=adaln_input,
                 combined_indices=combined,
                 rope_cache=rope_cache,
@@ -561,7 +597,23 @@ class MiniMaxH3DiT(nn.Module):
                 cu_seqlens_host=cu_seqlens_host,
                 max_seqlen=max_seqlen,
                 ulysses_active=context.ulysses_world_size > 1,
+                modulation_runs=modulation_runs,
+                attention_head_groups=attention_head_groups,
             )
+        else:
+            for block in self.blocks:
+                hidden = block(
+                    hidden,
+                    adaln_input=adaln_input,
+                    combined_indices=combined,
+                    rope_cache=rope_cache,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                    ulysses_active=context.ulysses_world_size > 1,
+                    modulation_runs=modulation_runs,
+                    attention_head_groups=attention_head_groups,
+                )
         # Full-prefix capture and sigma=0 clean commit consume only the K/V
         # staged by the 50 attention hooks above.  Their callers explicitly set
         # this private flag so the unused final logits are never constructed or

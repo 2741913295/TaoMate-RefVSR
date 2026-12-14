@@ -1,10 +1,13 @@
 # Modified for the TaoMate H3-VSR inference release.
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 import importlib
 import json
-from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
+import threading
 from typing import Any, Mapping
 
 import torch
@@ -169,8 +172,12 @@ def _local_tensor(
 def load_minimax_h3_dit_weights(
     model: MiniMaxH3DiT,
     transformer_root: str | Path,
+    *,
+    on_shard_progress: Any | None = None,
+    lora_state: Mapping[str, torch.Tensor] | None = None,
+    num_workers: int | None = None,
 ) -> H3NativeWeightReceipt:
-    """Stream official safetensors one tensor at a time into TP-local parameters."""
+    """Stream official safetensors into TP-local parameters, optionally overlapping LoRA merge."""
 
     if not isinstance(model, MiniMaxH3DiT):
         raise TypeError("model must be MiniMaxH3DiT")
@@ -192,8 +199,27 @@ def load_minimax_h3_dit_weights(
     for name, path in key_to_shard.items():
         by_shard[path].append(name)
     streamed_w8a8_linear_count = 0
-    with torch.no_grad():
-        for shard in shards:
+    total_shards = len(shards)
+    sample_param = next(iter(state.values()), None)
+    is_cpu_target = sample_param is not None and sample_param.device.type == "cpu"
+    can_merge_lora = (
+        lora_state is not None
+        and model.parallel_context.tp_world_size == 1
+    )
+    use_cuda_merge = can_merge_lora and is_cpu_target and torch.cuda.is_available()
+    merge_dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if use_cuda_merge
+        else (sample_param.device if sample_param is not None else torch.device("cpu"))
+    )
+    gpu_merge_lock = threading.Lock()
+    progress_lock = threading.Lock()
+    merged_targets: set[str] = set()
+    completed_shards = 0
+
+    def _load_one_shard(shard: Path) -> None:
+        nonlocal completed_shards
+        with torch.no_grad():
             with safe_open(str(shard), framework="pt", device="cpu") as handle:
                 for name in sorted(by_shard[shard]):
                     destination = state[name]
@@ -220,10 +246,81 @@ def load_minimax_h3_dit_weights(
                             f"H3 tensor dtype differs for {name}: "
                             f"{value.dtype} != {destination.dtype}"
                         )
-                    # Let copy_ perform the CPU-to-CUDA transfer directly.  An
-                    # explicit value.to(cuda) creates a second full-size CUDA
-                    # tensor while the destination parameter is already live.
-                    destination.copy_(value)
+                    lora_a_key = f"{owner_name}.lora_a"
+                    lora_b_key = f"{owner_name}.lora_b"
+                    if (
+                        can_merge_lora
+                        and leaf == "weight"
+                        and destination.dtype != torch.int8
+                        and lora_state is not None
+                        and lora_a_key in lora_state
+                        and lora_b_key in lora_state
+                    ):
+                        a = lora_state[lora_a_key]
+                        b = lora_state[lora_b_key]
+                        if a.shape[1] != destination.shape[1] or b.shape[0] != destination.shape[0]:
+                            raise H3NativeWeightError(f"LoRA dimensions differ for {owner_name}")
+                        if use_cuda_merge:
+                            with gpu_merge_lock:
+                                delta = torch.matmul(
+                                    b.to(device=merge_dev, dtype=torch.float32),
+                                    a.to(device=merge_dev, dtype=torch.float32),
+                                )
+                                merged_gpu = (
+                                    value.to(device=merge_dev, dtype=torch.float32) + delta
+                                ).to(dtype=destination.dtype)
+                                merged_cpu = merged_gpu.to(device="cpu")
+                                del delta, merged_gpu
+                            destination.copy_(merged_cpu)
+                            del merged_cpu
+                        else:
+                            delta = torch.matmul(
+                                b.to(device=destination.device, dtype=torch.float32),
+                                a.to(device=destination.device, dtype=torch.float32),
+                            )
+                            merged = (
+                                value.to(device=destination.device, dtype=torch.float32) + delta
+                            ).to(dtype=destination.dtype)
+                            destination.copy_(merged)
+                            del delta, merged
+                        with progress_lock:
+                            merged_targets.add(owner_name)
+                    else:
+                        # Let copy_ perform the CPU-to-CUDA transfer directly.  An
+                        # explicit value.to(cuda) creates a second full-size CUDA
+                        # tensor while the destination parameter is already live.
+                        destination.copy_(value)
+                    del value
+        if on_shard_progress is not None:
+            with progress_lock:
+                completed_shards += 1
+                idx_now = completed_shards
+            on_shard_progress(idx_now, total_shards, shard.name)
+
+    # Windows PyTorch 2.9 torch_cpu.dll can intermittently segfault (0xc0000005)
+    # when multiple threads concurrently call split/cat/copy_ during CPU shard load.
+    workers = (
+        int(num_workers)
+        if num_workers is not None
+        else (
+            1
+            if os.name == "nt"
+            else (min(4, total_shards) if (is_cpu_target and total_shards > 1) else 1)
+        )
+    )
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_load_one_shard, shard) for shard in shards]
+            for future in futures:
+                future.result()
+    else:
+        for shard in shards:
+            _load_one_shard(shard)
+
+    if use_cuda_merge:
+        torch.cuda.empty_cache()
+    if merged_targets:
+        model._merged_lora_targets = frozenset(merged_targets)
     pending_w8a8 = [
         name
         for name, module in model.named_modules()

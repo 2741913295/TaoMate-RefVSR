@@ -9,22 +9,44 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def _conv_tile_shape(x):
+    # Windows may use a full 3x3x3 im2col workspace. Budget the actual
+    # convolution dtype, including both halo planes, independently of T.
+    dtype = torch.get_autocast_dtype("cuda") if x.is_cuda and torch.is_autocast_enabled() else x.dtype
+    batch, channels, frames, height, width = x.shape
+    row_bytes = batch * channels * width * 27 * dtype.itemsize
+    max_rows = (4 << 30) // row_bytes
+    planes = max_rows // height
+    if frames <= planes:
+        return frames, height
+    step = max(1, min(24, planes - 2))
+    # If even three full planes don't fit, bound the height including halos.
+    rows = max_rows // min(frames, step + 2)
+    return step, height if rows >= height else max(1, rows - 2)
+
+
 class _Conv3d(nn.Conv3d):
     """Tile only the 3x3x3 convolution; normalization still sees the full sequence."""
     def __init__(self, cin, cout):
         super().__init__(cin, cout, 3, padding=1)
 
     def forward(self, x):
-        if x.shape[2] < 96 or x.shape[-2] < 128:
+        step, rows = _conv_tile_shape(x)
+        if x.shape[2] <= step and x.shape[3] <= rows:
             return super().forward(x)
         output = None
-        for start in range(0, x.shape[2], 24):
-            end = min(start + 24, x.shape[2])
+        for start in range(0, x.shape[2], step):
+            end = min(start + step, x.shape[2])
             lo, hi = max(start - 1, 0), min(end + 1, x.shape[2])
-            tile = super().forward(x[:, :, lo:hi].contiguous())
-            if output is None:
-                output = tile.new_empty(tile.shape[:2] + (x.shape[2],) + tile.shape[-2:])
-            output[:, :, start:end].copy_(tile[:, :, start-lo:end-lo])
+            for top in range(0, x.shape[3], rows):
+                bottom = min(top + rows, x.shape[3])
+                y0, y1 = max(top - 1, 0), min(bottom + 1, x.shape[3])
+                tile = super().forward(x[:, :, lo:hi, y0:y1].contiguous())
+                if output is None:
+                    output = tile.new_empty((*tile.shape[:2], *x.shape[2:]))
+                output[:, :, start:end, top:bottom].copy_(
+                    tile[:, :, start-lo:end-lo, top-y0:bottom-y0])
+                del tile
         return output
 
 

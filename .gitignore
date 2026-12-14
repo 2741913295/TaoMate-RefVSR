@@ -9,4 +9,10 @@ outputs/
 *.safetensors
 *.pt
 *.pth
+*.nk
+*.nk~
+*.log
+*.metrics.json
+*.mp4
+prompt.txt
 .env

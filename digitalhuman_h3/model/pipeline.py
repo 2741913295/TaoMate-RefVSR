@@ -35,6 +35,7 @@ class MiniMaxH3NativePipeline:
         world_size: int,
         defer_transformer: bool = False,
         defer_text_encoder: bool = False,
+        load_tokenizer: bool = True,
         transformer_load_w8a8_policy: str | None = None,
     ) -> None:
         if variant not in {"fl2va", "ref2va"}:
@@ -47,8 +48,8 @@ class MiniMaxH3NativePipeline:
         self.rank = rank
         self.world_size = world_size
         self.transformer_load_w8a8_policy = transformer_load_w8a8_policy
-        self.tokenizer = self._load_tokenizer()
-        self.processor = self._load_processor()
+        self.tokenizer = self._load_tokenizer() if load_tokenizer else None
+        self.processor = self._load_processor() if load_tokenizer else None
         with use_parallel_context(parallel_context):
             self.text_encoder: MiniMaxH3TextEncoder | None = None
             self.text_weight_receipt: Any | None = None
@@ -63,6 +64,7 @@ class MiniMaxH3NativePipeline:
         if self.transformer is not None:
             self.transformer.eval()
         self.video_vae: Any | None = None
+        self.video_config: dict[str, Any] | None = None
         self.audio_vae: Any | None = None
         self.output_decoder: H3LatentDecoder | None = None
         self._output_decoder_lock = threading.Lock()
@@ -82,18 +84,30 @@ class MiniMaxH3NativePipeline:
             "decoder_tile_overlap": None,
         }
 
-    def load_transformer(self) -> MiniMaxH3DiT:
-        """Materialize the DiT after prompt encoding when GPU memory is tight."""
+    def load_transformer(
+        self,
+        *,
+        device: torch.device | str | None = None,
+        on_shard_progress: Any | None = None,
+        lora_state: Any | None = None,
+        num_workers: int | None = None,
+    ) -> MiniMaxH3DiT:
+        """Materialize the DiT on GPU or CPU (for block-level CPU offload)."""
 
+        target_device = self.device if device is None else torch.device(device)
         if self.transformer is None:
             with use_parallel_context(self.parallel_context):
                 transformer = MiniMaxH3DiT.allocate(
-                    self.device,
+                    target_device,
                     parallel_context=self.parallel_context,
                     load_time_w8a8_policy=self.transformer_load_w8a8_policy,
                 )
                 receipt = load_minimax_h3_dit_weights(
-                    transformer, self.partition_root / "transformer"
+                    transformer,
+                    self.partition_root / "transformer",
+                    on_shard_progress=on_shard_progress,
+                    lora_state=lora_state,
+                    num_workers=num_workers,
                 )
             transformer.eval()
             self.transformer = transformer
@@ -101,6 +115,10 @@ class MiniMaxH3NativePipeline:
         return self.transformer
 
     def load_text_encoder(self) -> MiniMaxH3TextEncoder:
+        if self.tokenizer is None:
+            self.tokenizer = self._load_tokenizer()
+        if self.processor is None:
+            self.processor = self._load_processor()
         if self.text_encoder is None:
             with use_parallel_context(self.parallel_context):
                 self.text_encoder = MiniMaxH3TextEncoder.allocate(
@@ -174,7 +192,13 @@ class MiniMaxH3NativePipeline:
         torch.distributed.all_gather_object(errors, error)
         return next((str(item) for item in errors if item is not None), None)
 
-    def _load_output_decoder(self) -> H3LatentDecoder:
+    def attach_video_vae(self, video_vae: Any, video_config: dict[str, Any]) -> None:
+        """Reuse an already-loaded CPU-resident Video VAE instead of reading it from disk again."""
+        self.video_vae = video_vae
+        self.video_config = video_config
+
+    def _load_output_decoder(self, *, load_audio: bool | None = None) -> H3LatentDecoder:
+        need_audio = (self.rank == 0) if load_audio is None else (load_audio and self.rank == 0)
         with self._output_decoder_lock:
             if self.output_decoder is None:
                 self.output_decoder = H3LatentDecoder(
@@ -187,7 +211,9 @@ class MiniMaxH3NativePipeline:
                     ),
                     video_parallel_rank=self.rank,
                     video_parallel_world_size=self.world_size,
-                    load_audio=self.rank == 0,
+                    load_audio=need_audio,
+                    video_vae=self.video_vae,
+                    video_config=self.video_config,
                 )
                 self.output_decoder.enable_video_vae_cpu_temporal_output(
                     balanced_across_ranks=self._video_vae_inference["balanced_cpu_output"]
@@ -326,7 +352,7 @@ class MiniMaxH3NativePipeline:
         decoder = None
         local_error = None
         try:
-            decoder = self._load_output_decoder()
+            decoder = self._load_output_decoder(load_audio=decode_audio)
         except Exception as exc:
             local_error = (
                 f"rank {self.rank} VAE initialization: "

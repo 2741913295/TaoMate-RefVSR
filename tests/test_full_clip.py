@@ -57,6 +57,7 @@ class FullClipTests(unittest.TestCase):
                                                                ref_blocks=shared['ref_blocks'])
                         offset = 5 * 40 / 24 if has_prefix else 0
                         for call in model.calls:
+                            self.assertTrue(call["skip_audio_output_head"])
                             pos = call['img_pos_info']['position_ids']
                             target = call['img_pos_for_infer_output_info']['position_ids']
                             apos = call['audio_pos_info']['position_ids']

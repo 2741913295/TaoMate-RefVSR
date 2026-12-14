@@ -89,13 +89,24 @@ Prepare a detailed `prompt.txt` and a clear reference image using the [usage rec
 
 ```bash
 python infer.py \
-  --input input.mp4 \
-  --output outputs/restored.mp4 \
-  --model-root weights/MiniMax-H3 \
-  --weights weights/TaoMate-RefVSR \
-  --prompt-file prompt.txt \
-  --ref reference.png \
-  --scale 2
+  --input /path/to/input.mp4 \
+  --output /path/to/restored.mp4 \
+  --model-root /path/to/weights \
+  --weights /path/to/weights \
+  --prompt-file /path/to/prompt.txt \
+  --ref /path/to/reference.png \
+  --scale 2 --tight-align
+```
+
+For reference-free inference using precomputed prompt embeddings (`/path/to/weights/prompt_embeds.pt` generated once via `python cache_prompt.py`), `--prompt` and `--prompt-file` can be omitted:
+
+```bash
+python infer.py \
+  --input /path/to/input.mp4 \
+  --output /path/to/restored.mp4 \
+  --model-root /path/to/weights \
+  --weights /path/to/weights \
+  --scale 2 --steps 1 --tight-align --encoder libx264
 ```
 
 `--ref` is optional and repeatable. Supply references in the same order as the `<Picture 1>`, `<Picture 2>`, … references in your prompt. Use `--prompt-file prompt.txt` for a longer UTF-8 prompt. If a matching high-resolution opening frame is available, add `--hd-reference opening_frame.png`; it is a read-only prefix, not generated-frame feedback.
@@ -107,7 +118,14 @@ python infer.py \
 | `--steps` | `2` | Full-clip Euler steps; `1` is also supported |
 | `--sigma` | `0.5` | Initial noise strength |
 | `--seed` | `42` | Noise seed |
-| `--tp`, `--ulysses` | `4`, `2` | Single-node parallel topology |
+| `--tp`, `--ulysses` | `1`, `1` | Single-node parallel topology (set `>1` for multi-GPU `torchrun`) |
+| `--tight-align` | `False` | Align canvas to `16px`/`32px` instead of `128px` with zero pixel shift |
+| `--color-fix` / `--no-color-fix` | `True` | Low-frequency color/luminance alignment with source video + VUI color tags |
+| `--encoder` | `libx264` | Video encoder for single-pass MP4 export (`libx264` or `nvenc`) |
+| `--dit-offload` / `--no-dit-offload` | Auto | Block-level DiT CPU offload (enabled by default when `tp * ulysses == 1`) |
+| `--dit-prefetch-blocks` | `2` | Max DiT blocks to async-prefetch ahead onto GPU |
+| `--vram-reserve-gb` | `3.0` | VRAM headroom in GiB for prefetch and single-GPU allocator budget |
+| `--prompt-embeds` | `/path/to/weights/prompt_embeds.pt` | Precomputed prompt embeddings `.pt` file |
 | `--work-dir` | System temporary directory | Location for decoded frames and intermediate media |
 
 The video is sampled at **24 fps** over its full duration. The final output retains that duration to the nearest 24-fps frame and preserves the source audio content (AAC re-encoded). Inputs without audio remain silent. Output paths must be new files.
@@ -136,6 +154,37 @@ lip movements, head motion, body pose, framing, and camera movement.
 Keep the original lighting, colors, and background consistent across frames.
 Produce natural, temporally consistent detail without exaggerated sharpening.
 ```
+
+## Single-GPU Optimizations & Benchmarks
+
+This fork includes single-GPU (24 GB VRAM + 128 GB RAM) optimizations and serving utilities (`cache_prompt.py`, `batch_infer.py`, `serve.py`, `gradio_app.py`):
+
+- **Prompt Embedding Cache**: Precompute fixed text embeddings (`cache_prompt.py`) to skip loading the 62 GB text encoder during reference-free runs.
+- **2-Slot Ping-Pong DiT Offload & LoRA Merge**: Overlaps CPU-to-GPU block prefetching with compute and merges LoRA weights during shard loading (serial shard loading on Windows).
+- **Zero-Copy Attention & Adaptive Head Grouping**: Eliminates redundant Q/K/V/O copies and accumulator buffers, and automatically splits attention heads into exact groups when sequences exceed single-group VRAM budgets (supporting up to 5s 4K output).
+- **Tight Alignment & Streaming Export**: `--tight-align` cuts wasted edge-padding tokens; GPU-side `decode_and_mux` overlaps 2D-optimized ViT3D decoding (~1.56× faster) with single-pass `libx264` encoding and low-frequency color alignment (`--color-fix`).
+
+### Before vs. After Optimization (`1344x768`, `5.04s` / `121 frames`, `2x -> 2688x1536`, RTX 4090 D 24 GB)
+
+| Version | Steps | Total Time | Peak VRAM (Alloc / Reserved) | Peak Host RAM |
+| --- | --- | --- | --- | --- |
+| Baseline single-GPU port | 2 | 20m 37s | 16.26 GiB / 18.63 GiB | 78.98 GiB |
+| Optimized (persistent session) | 2 | 12m 11s | 14.77 GiB / 17.08 GiB | 89.16 GiB |
+| Optimized (persistent session) | 1 | 6m 50s | 14.77 GiB / 17.08 GiB | 89.16 GiB |
+| Optimized (CLI cold start + color fix) | 1 | 9m 29s | 14.74 GiB / 17.03 GiB | 81.61 GiB |
+
+### Multi-Resolution Benchmarks (Optimized, `--scale 2 --tight-align`, RTX 4090 D 24 GB)
+
+| Input Resolution | Output Resolution | Duration (Frames) | 1-Step Time | 2-Step Time | Peak VRAM (Alloc) |
+| --- | --- | --- | --- | --- | --- |
+| `1024x576` | `2048x1152` | `4.00s` (96) | 2m 30s | 3m 49s | 10.12 GiB |
+| `1024x576` | `2048x1152` | `10.04s` (241) | 8m 03s | 14m 20s | 15.82 GiB |
+| `720x1280` | `1440x2560` | `3.92s` (94) | 4m 46s | 8m 04s | 12.68 GiB |
+| `1280x720` | `2560x1440` | `12.00s` (288) | 23m 23s | 42m 18s | 17.99 GiB |
+| `1920x1080` | `3840x2160` | `2.00s` (48) | 6m 08s | 10m 55s | 14.11 GiB |
+| `1920x1080` | `3840x2160` | `4.71s` (113) | 21m 36s | 39m 37s | 17.41 GiB |
+| `1920x1080` (`--hd-reference`) | `3840x2160` | `4.71s` (113) | 26m 42s | — | 18.70 GiB |
+| `2048x1080` | `4096x2160` | `3.92s` (94) | 18m 47s | 34m 34s | 17.49 GiB |
 
 ## Tests
 

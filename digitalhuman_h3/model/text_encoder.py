@@ -468,6 +468,8 @@ def _selected_weight(name: str) -> bool:
 def load_minimax_h3_text_weights(
     model: MiniMaxH3TextEncoder,
     text_encoder_root: str | Path,
+    *,
+    on_shard_progress: Any | None = None,
 ) -> H3TextWeightReceipt:
     root = Path(text_encoder_root).expanduser().resolve(strict=True)
     if not root.is_dir():
@@ -491,7 +493,9 @@ def load_minimax_h3_text_weights(
         shards.setdefault(shard, []).append(name)
     safe_open = importlib.import_module("safetensors").safe_open
     with torch.no_grad():
-        for shard, names in sorted(shards.items(), key=lambda item: item[0].name):
+        sorted_shards = sorted(shards.items(), key=lambda item: item[0].name)
+        total_shards = len(sorted_shards)
+        for shard_idx, (shard, names) in enumerate(sorted_shards, 1):
             with safe_open(str(shard), framework="pt", device="cpu") as handle:
                 for name in sorted(names):
                     value = handle.get_tensor(name)
@@ -516,6 +520,8 @@ def load_minimax_h3_text_weights(
                     destination.copy_(
                         value.to(device=destination.device, dtype=destination.dtype)
                     )
+            if on_shard_progress is not None:
+                on_shard_progress(shard_idx, total_shards, shard.name)
     model.eval()
     return H3TextWeightReceipt(
         text_encoder_root=str(root),

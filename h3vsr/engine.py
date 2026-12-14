@@ -1,5 +1,8 @@
 """Full-clip RAW restoration: one packed video sequence per Euler update."""
 
+from contextlib import contextmanager
+import time
+
 import torch
 from digitalhuman_h3.model.architecture import MINIMAX_H3_ADALN_MODALITY_NUM
 from digitalhuman_h3.model.denoise import MiniMaxH3DenoiseBranch
@@ -10,6 +13,18 @@ from digitalhuman_h3.model.packed_tokens import (
 )
 
 PATCH_SIZE = (1, 2, 2)
+
+
+@contextmanager
+def full_precision_reductions():
+    """Keep BF16 GEMM partial sums in FP32 across shape-dependent CUDA kernels."""
+    backend = torch.backends.cuda.matmul
+    previous = backend.allow_bf16_reduced_precision_reduction
+    backend.allow_bf16_reduced_precision_reduction = False
+    try:
+        yield
+    finally:
+        backend.allow_bf16_reduced_precision_reduction = previous
 
 
 def sigma_schedule(sigma, steps):
@@ -61,9 +76,13 @@ class FullClipBranch:
             device=device, parallel_context=context,
         )
         static = self.branch.static_kwargs
-        static["prompt_embeds"] = transformer.refine_prompt_embeds(
-            static["prompt_embeds"], static["refiner_packed_seq_params"]["cu_seqlens_q"], device=device,
-        )
+        pre_refined = shared.get("refined_prompt_embeds")
+        if pre_refined is not None:
+            static["prompt_embeds"] = pre_refined.to(device=device)
+        else:
+            static["prompt_embeds"] = transformer.refine_prompt_embeds(
+                static["prompt_embeds"], static["refiner_packed_seq_params"]["cu_seqlens_q"], device=device,
+            )
         static["refined_prompt_embeds_length"] = int(static["prompt_embeds"].shape[0])
         static["rope_cache"] = transformer.build_rope_cache(static["img_position_ids"], device=device)
 
@@ -84,13 +103,14 @@ class FullClipBranch:
             video_rows=torch.cat(parts), audio_rows=audio,
             step_timesteps=(unique, inverse, combined), refresh_all_media_rows=True,
         )
-        velocity, _ = self.transformer(**kwargs)
+        # The audio conditions remain in attention. Only video velocity is consumed.
+        velocity, _ = self.transformer(**kwargs, skip_audio_output_head=True)
         return velocity.reshape_as(video).float()
 
 
 @torch.inference_mode()
 def denoise_latents(transformer, clean_latents, shared, geometry, device, context, *,
-                    sigma, steps, seed=42, on_progress=None):
+                    sigma, steps, seed=42, on_progress=None, on_step_complete=None):
     """Denoise all input frames together, then return the full CPU video latent."""
     _, channels, target_t, height, width = clean_latents.shape
     if (target_t, height, width) != tuple(geometry[k] for k in
@@ -109,9 +129,22 @@ def denoise_latents(transformer, clean_latents, shared, geometry, device, contex
         hd = hd.to(device=device, dtype=torch.float32)
     branch = FullClipBranch(transformer, shared, geometry, device, context)
     schedule = sigma_schedule(sigma, steps)
+    is_cuda = torch.device(device).type == "cuda"
     for step, (current, following) in enumerate(zip(schedule, schedule[1:]), 1):
+        if on_step_complete is not None and is_cuda:
+            torch.cuda.synchronize(device)
+        t_step = time.perf_counter()
         velocity = branch.velocity(refs, video, audio, current, hd=hd)
         video.add_(velocity, alpha=current - following)
+        del velocity
+        if is_cuda and step < steps and getattr(transformer, "_block_offloader", None) is not None:
+            # All block transfers are drained here. Return free segments once
+            # between Euler passes, never within the per-block hot path.
+            torch.cuda.empty_cache()
+        if on_step_complete is not None:
+            if is_cuda:
+                torch.cuda.synchronize(device)
+            on_step_complete(step, steps, time.perf_counter() - t_step)
         if on_progress is not None:
             on_progress(step, steps)
     return minimax_h3_unpatchify_video_tokens(
